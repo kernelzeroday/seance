@@ -18,12 +18,16 @@ pub(super) fn root(agent: Agent) -> PathBuf {
         Agent::Pi => std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| super::home().join(".pi/agent/sessions")),
+        Agent::Tengu => std::env::var_os("TENGU_HOME")
+            .map(|h| PathBuf::from(h).join("sessions"))
+            .unwrap_or_else(|| super::home().join(".tengu/sessions")),
         _ => super::home().join(".omp/agent/sessions"),
     }
 }
 
 pub fn scan(agent: Agent, cache: &FileCache) -> Result<Vec<Session>> {
-    let files = files_with(&root(agent), ".jsonl", 1);
+    let depth = if matches!(agent, Agent::Tengu) { 0 } else { 1 };
+    let files = files_with(&root(agent), ".jsonl", depth);
     Ok(cache.parse_all(files, |p| parse(agent, p)))
 }
 
@@ -51,6 +55,16 @@ fn parse(agent: Agent, path: &Path) -> Option<Session> {
             Some("session") => {
                 id = v.get("id").and_then(Value::as_str).map(String::from);
                 cwd = v.get("cwd").and_then(Value::as_str).map(String::from);
+                if let Some(t) = v.get("title").and_then(Value::as_str) {
+                    if !t.trim().is_empty() {
+                        title = t.trim().to_string();
+                    }
+                }
+                if let Some(m) = v.get("model").and_then(Value::as_str) {
+                    if !m.trim().is_empty() {
+                        model = Some(m.trim().to_string());
+                    }
+                }
             }
             Some("title" | "title_change" | "session_info") => {
                 if let Some(t) = v
@@ -108,6 +122,7 @@ fn parse(agent: Agent, path: &Path) -> Option<Session> {
         model,
         branch: None,
         path: Some(path.to_path_buf()),
+        ghost: false,
     })
 }
 
@@ -155,4 +170,41 @@ pub fn transcript(s: &Session) -> Result<Vec<Turn>> {
         true
     })?;
     Ok(turns)
+}
+
+#[cfg(test)]
+mod tengu_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn parses_tengu_jsonl_session() {
+        let dir = std::env::temp_dir().join(format!("seance-tengu-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("2026-11-26T00-00-00_abcd1234.jsonl");
+        let content = r#"{"type":"session","version":3,"id":"2026-11-26T00-00-00_abcd1234","timestamp":"2026-11-26T00:00:00Z","cwd":"/tmp/demo","title":"Localhost Audit","taskId":1,"model":"kelsey-ai-llama.cpp/inkling-2-mini"}
+{"type":"message","id":"m1","parentId":null,"timestamp":"2026-11-26T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"scan localhost:8080"}]}}
+{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-11-26T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"Found /health endpoint"}]}}
+"#;
+        fs::write(&file, content).unwrap();
+
+        let sess = parse(Agent::Tengu, &file).expect("should parse tengu jsonl");
+        assert_eq!(sess.agent, Agent::Tengu);
+        assert_eq!(sess.id, "2026-11-26T00-00-00_abcd1234");
+        assert_eq!(sess.title, "Localhost Audit");
+        assert_eq!(
+            sess.model.as_deref(),
+            Some("kelsey-ai-llama.cpp/inkling-2-mini")
+        );
+        assert_eq!(sess.messages, 2);
+        assert_eq!(
+            Agent::Tengu.resume_args(&sess),
+            vec!["--resume", "2026-11-26T00-00-00_abcd1234"]
+        );
+
+        let turns = transcript(&sess).expect("should read transcript");
+        assert_eq!(turns.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

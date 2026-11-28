@@ -139,6 +139,7 @@ fn parse(path: &Path) -> Option<Session> {
         model,
         branch,
         path: Some(path.to_path_buf()),
+        ghost: false,
     })
 }
 

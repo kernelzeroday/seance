@@ -66,6 +66,7 @@ pub fn scan() -> Result<Vec<Session>> {
             messages: r.get::<_, i64>(5)? as usize,
             branch: None,
             path: Some(path.clone()),
+            ghost: false,
         })
     })?;
     Ok(rows.flatten().filter(|s| !s.title.is_empty()).collect())

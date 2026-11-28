@@ -250,6 +250,7 @@ mod tests {
             model: None,
             branch: None,
             path: None,
+            ghost: false,
         }
     }
 

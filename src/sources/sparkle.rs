@@ -49,6 +49,7 @@ pub fn scan() -> Result<Vec<Session>> {
             model: Some(r.get(2)?),
             branch: None,
             path: Some(path.clone()),
+            ghost: false,
         })
     })?;
     Ok(rows.flatten().filter(|s| s.messages > 0).collect())

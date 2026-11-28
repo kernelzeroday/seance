@@ -1,11 +1,13 @@
 //! seance: one picker for the sessions every coding agent leaves behind. Browse them, preview
 //! them, resume one, or start a new session with any agent in any folder.
 
+mod archive;
 mod clipboard;
 mod config;
 mod folders;
 mod launch;
 mod model;
+mod redeploy;
 mod search;
 mod select;
 mod sources;
@@ -48,7 +50,10 @@ use crate::{
                   seance search QUERY --json    sessions whose title or conversation match\n  \
                   seance show ID --json --last 20\n  \
                   seance list --json -a claude -H\n\
-                  JSON results carry `resume`: the shell command that reopens the session."
+                  JSON results carry `resume`: the shell command that reopens the session.\n\n\
+                  seance keeps a compressed copy of every session (~/.local/share/seance/archive.db),\n\
+                  so sessions an agent deletes stay listed (`ghost`) and can still be resumed, and\n\
+                  any session can move to another agent: seance open ID --with AGENT"
 )]
 struct Cli {
     /// Start with this filter typed in
@@ -114,8 +119,19 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Resume a session by id (a unique prefix is enough)
+    /// Resume a session by id (a unique prefix is enough); one its agent deleted is restored
+    /// from seance's archive first
     Resume { id: String },
+    /// Open a session with another agent: AGENT gets the whole conversation
+    #[command(alias = "redeploy")]
+    Open {
+        id: String,
+        /// The agent to open it with
+        #[arg(short, long = "with", value_name = "AGENT")]
+        with: String,
+    },
+    /// Bring seance's archive of every session up to date and show what it holds
+    Archive,
     /// Print a session's whole conversation
     Show {
         id: String,
@@ -142,8 +158,11 @@ fn parse_agent(s: &str) -> Result<Agent> {
     })
 }
 
+/// Every session of every shown agent, newest first. With the archive on, each new or changed
+/// session is archived, and sessions an agent has deleted are listed again as ghosts.
 fn scan_all(cfg: &Config) -> Vec<Session> {
     let cache = FileCache::load();
+    let mut scanned = Vec::new();
     let mut all: Vec<Session> = std::thread::scope(|scope| {
         let handles: Vec<_> = Agent::ALL
             .into_iter()
@@ -157,7 +176,10 @@ fn scan_all(cfg: &Config) -> Vec<Session> {
             .into_iter()
             .filter_map(|h| h.join().ok())
             .flat_map(|(a, r)| match r {
-                Ok(v) => v,
+                Ok(v) => {
+                    scanned.push(a);
+                    v
+                }
                 Err(e) => {
                     syslog::warning(&format!("{}: {e:#}", a.key()));
                     vec![]
@@ -166,6 +188,10 @@ fn scan_all(cfg: &Config) -> Vec<Session> {
             .collect()
     });
     cache.save();
+    if cfg.archive() {
+        let ghosts = archive::sync_and_haunt(&all, &scanned);
+        all.extend(ghosts);
+    }
     all.sort_by_key(|s| std::cmp::Reverse(s.updated));
     all
 }
@@ -173,9 +199,17 @@ fn scan_all(cfg: &Config) -> Vec<Session> {
 /// A session as JSON for scripts and agents, with the command that reopens it.
 fn session_json(cfg: &Config, s: &Session, here: &std::path::Path) -> serde_json::Value {
     let mut v = serde_json::to_value(s).unwrap_or_default();
-    let plan = launch::resume(cfg, s, here);
-    v["resume"] = serde_json::json!(plan.shell());
+    v["resume"] = serde_json::json!(resume_command(cfg, s, here));
     v
+}
+
+/// The shell command that reopens `s`. A ghost goes through seance, which restores it first.
+fn resume_command(cfg: &Config, s: &Session, here: &std::path::Path) -> String {
+    if s.ghost {
+        format!("seance resume {}", s.id)
+    } else {
+        launch::resume(cfg, s, here).shell()
+    }
 }
 
 /// The one session whose id starts with `id`.
@@ -221,6 +255,22 @@ fn run_plan(plan: Plan, print: bool) -> Result<()> {
     }
     eprintln!("\x1b[38;2;255;160;200m↪\x1b[0m {}", plan.display());
     plan.exec()
+}
+
+/// Opens `s` with `target` (writing what that takes) and runs it.
+fn open_with(
+    cfg: &Config,
+    s: &Session,
+    target: Agent,
+    here: &std::path::Path,
+    print: bool,
+) -> Result<()> {
+    let (plan, how) = redeploy::open(cfg, s, target, here)?;
+    eprintln!(
+        "\x1b[38;2;255;160;200m☽\x1b[0m {}",
+        redeploy::describe(s, target, how, &plan)
+    );
+    run_plan(plan, print)
 }
 
 fn main() {
@@ -296,7 +346,7 @@ fn real_main() -> Result<()> {
                     out!("{}", session_json(&cfg, &s, &here));
                 } else {
                     out!(
-                        "{:<9} {:>4}  {:<38}  {}  {}",
+                        "{:<9} {:>4}  {:<38}  {}  {}{}",
                         s.agent.key(),
                         text::ago(s.updated, now),
                         text::fit(&s.id, 38),
@@ -304,6 +354,7 @@ fn real_main() -> Result<()> {
                             .as_ref()
                             .map(|c| text::tilde(c))
                             .unwrap_or_else(|| "-".into()),
+                        if s.ghost { "(archived) " } else { "" },
                         text::fit(&s.title, 70),
                     );
                 }
@@ -313,7 +364,65 @@ fn real_main() -> Result<()> {
         Some(Cmd::Resume { id }) => {
             let all = scan_all(&cfg);
             let s = find(&all, &id)?;
-            run_plan(launch::resume(&cfg, s, &here), cli.print)
+            if !s.ghost {
+                return run_plan(launch::resume(&cfg, s, &here), cli.print);
+            }
+            // Gone from its agent: its own agent if it can take it back, else say who can.
+            match redeploy::how(s, s.agent, true) {
+                Some(_) => open_with(&cfg, s, s.agent, &here, cli.print),
+                None => bail!(
+                    "{} no longer has {} and can't be handed it back; open it with another                      agent: seance open {} --with AGENT ({})",
+                    s.agent.key(),
+                    s.id,
+                    s.id,
+                    redeploy::targets(s)
+                        .iter()
+                        .map(|(a, _)| a.key())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }
+        }
+        Some(Cmd::Open { id, with }) => {
+            let target = parse_agent(&with)?;
+            let all = scan_all(&cfg);
+            let s = find(&all, &id)?;
+            open_with(&cfg, s, target, &here, cli.print)
+        }
+        Some(Cmd::Archive) => {
+            if !cfg.archive() {
+                bail!("the archive is off (archive = false in the config)");
+            }
+            let all = scan_all(&cfg);
+            let st = archive::Archive::open()?.stats()?;
+            let mb = |b: u64| b as f64 / 1_048_576.0;
+            out!(
+                "{} sessions archived ({} with the agent's own file), {} only in the archive",
+                st.sessions,
+                st.with_file,
+                st.ghosts
+            );
+            out!(
+                "{:.1} MB of conversations and files stored in {:.1} MB ({:.1}x), database {:.1} MB",
+                mb(st.plain),
+                mb(st.packed),
+                st.plain as f64 / st.packed.max(1) as f64,
+                mb(st.db_size)
+            );
+            if let Some(p) = archive::path() {
+                out!("{}", text::tilde(&p));
+            }
+            let now = text::now();
+            for s in all.iter().filter(|s| s.ghost).take(20) {
+                out!(
+                    "  ghost {:<9} {:>4}  {:<38}  {}",
+                    s.agent.key(),
+                    text::ago(s.updated, now),
+                    text::fit(&s.id, 38),
+                    text::fit(&s.title, 60),
+                );
+            }
+            Ok(())
         }
         Some(Cmd::Show {
             id,
@@ -394,7 +503,7 @@ fn real_main() -> Result<()> {
                     out!("{v}");
                 } else {
                     out!(
-                        "{:<9} {:>4}  {:<38}  {}  {}",
+                        "{:<9} {:>4}  {:<38}  {}  {}{}",
                         s.agent.key(),
                         text::ago(s.updated, now),
                         text::fit(&s.id, 38),
@@ -402,6 +511,7 @@ fn real_main() -> Result<()> {
                             .as_ref()
                             .map(|c| text::tilde(c))
                             .unwrap_or_else(|| "-".into()),
+                        if s.ghost { "(archived) " } else { "" },
                         text::fit(&s.title, 70),
                     );
                     if let Some(sn) = &snippet {

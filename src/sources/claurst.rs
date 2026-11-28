@@ -187,6 +187,7 @@ fn parse(id_path: &Path) -> Option<Session> {
         model: meta.get("model").and_then(Value::as_str).map(String::from),
         branch: None,
         path: Some(id_path.with_extension("json")),
+        ghost: false,
         id,
     })
 }

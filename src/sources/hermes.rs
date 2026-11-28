@@ -53,6 +53,7 @@ pub fn scan() -> Result<Vec<Session>> {
             messages: r.get::<_, Option<i64>>(6)?.unwrap_or(0) as usize,
             updated: r.get::<_, Option<f64>>(7)?.unwrap_or(0.0) as i64,
             path: Some(path.clone()),
+            ghost: false,
         })
     })?;
     Ok(rows.flatten().collect())

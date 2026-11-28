@@ -100,6 +100,7 @@ pub fn scan() -> Result<Vec<Session>> {
             model,
             branch: None,
             path: Some(log),
+            ghost: false,
             id,
         });
     }

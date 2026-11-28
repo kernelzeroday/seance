@@ -91,6 +91,7 @@ pub fn scan() -> Result<Vec<Session>> {
                 model: None,
                 branch: None,
                 path: db.exists().then_some(db),
+                ghost: false,
             });
         }
     }
@@ -120,6 +121,7 @@ pub fn scan() -> Result<Vec<Session>> {
                 model: None,
                 branch: None,
                 path: Some(p),
+                ghost: false,
                 id,
             });
         }

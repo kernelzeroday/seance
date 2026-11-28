@@ -67,6 +67,7 @@ fn parse(path: &Path) -> Option<Session> {
         model: profile,
         branch: None,
         path: Some(path.to_path_buf()),
+        ghost: false,
     })
 }
 

@@ -57,12 +57,44 @@ open/close events are ignored); idle, it uses no measurable CPU. `● live` in t
 shows the watches are on; ^R still rescans everything.
 
 `CLAUDE_CONFIG_DIR`, `CLAURST_HOME`, `CODEX_HOME`, `HERMES_HOME`, `PI_CODING_AGENT_SESSION_DIR` and
-`XDG_DATA_HOME` are honoured. seance only ever reads these files and databases (SQLite is
-opened read-only). Parsed file sessions are cached in `~/.cache/seance/index.json` by size
+`XDG_DATA_HOME` are honoured. seance only reads these files and databases (SQLite is opened
+read-only); it never changes one, and only adds new session files when you move a session to
+another agent (see [Archive](#archive)). Parsed file sessions are cached in `~/.cache/seance/index.json` by size
 and modification time, so a rescan only reads what changed.
 
 Antigravity keeps its steps as protobuf without a published schema; its preview shows the
 prompts, the assistant's prose and the tool calls it can read from them.
+
+### Archive
+
+seance keeps its own copy of every session it sees, so a conversation outlives the agent's
+logs: `~/.local/share/seance/archive.db`, an SQLite file readable only by you. Per session it
+holds the details, the conversation in seance's portable form (what `seance show` prints), and,
+for agents that keep a file per session (Claude Code, Codex, pi, omp, tengu, sd), that file
+byte for byte. Everything is zstd-compressed, and a session is archived again only when it
+changes. The picker archives as it scans and as sessions change live, and every CLI command
+brings the archive up to date before it answers (after the first run this costs a few
+milliseconds). Session files full of pasted images barely compress, since images already
+are compressed; the conversations themselves take very little space.
+
+When an agent deletes a session (or its logs), seance keeps listing it, marked `◌` and
+`archived` (`"ghost": true` in JSON). It previews, searches and copies like any other.
+Enter restores it: the archived file goes back where it was, and the agent resumes it as
+usual. An agent whose sessions live in a database it owns can't be handed the session back
+that way, so seance asks which agent should take it.
+
+**Any session can move to another agent** (^T in the picker, or `seance open ID --with AGENT`):
+
+| to                     | how                                                                 |
+|------------------------|---------------------------------------------------------------------|
+| claude, pi, omp        | **full history**: written as a new session in that agent's own format and resumed, the whole conversation in context |
+| codex, opencode, fx, agy | **handoff**: the conversation goes to `~/.local/share/seance/handoff/AGENT-ID.md`, and the agent starts a new session asked to read it |
+| its own agent          | resume, or restore if the agent deleted it                          |
+
+Tool calls travel as one-line notes (`[tool: bash  ls]`); their output is not carried over.
+A moved session opens with a short note saying where it came from. pi and omp sessions get
+the model those agents are set to start with. `archive = false` in the config turns all of
+this off.
 
 ## Keys
 
@@ -79,6 +111,7 @@ prompts, the assistant's prose and the tool calls it can read from them.
 | ^V             | show or hide the preview                                       |
 | ^Y             | copy the conversation to the clipboard (`wl-copy` on Wayland, `xclip`/`xsel` on X11, else OSC 52) |
 | ^E             | copy the resume command (or click the `↵ …` line above the preview) |
+| ^T             | open the session with another agent (see [Archive](#archive))  |
 | ^R             | rescan                                                         |
 | Esc            | clear the filter, then quit                                    |
 | ^C ^C, ^D ^D   | quit (press twice quickly; the first ^C also clears the filter) |
@@ -106,7 +139,9 @@ seance [FILTER…]          open the picker (-a AGENT one tab, -H only this fold
 seance list [-a AGENT] [-H] [-n N] [--json]
 seance search QUERY…      search titles and conversations (--json, -a, -H, -n)
 seance show ID [--copy]   print a session's whole conversation, or copy it (--json, --last N)
-seance resume ID          resume by id (a unique prefix is enough)
+seance resume ID          resume by id (a unique prefix is enough); restores an archived one first
+seance open ID --with AGENT   move a session to another agent and open it there
+seance archive            bring the archive up to date and show what it holds
 seance new AGENT [DIR]    start a new session
 seance agents             which agents are installed, with session counts
 ```
@@ -138,7 +173,8 @@ seance agents                                           installed agents and ses
 ```
 
 `--json` prints one object per session (`agent`, `id`, `title`, `prompt`, `cwd`, `updated` as
-Unix seconds, `messages`, `model`, `path`) plus `resume`, the shell command that reopens it;
+Unix seconds, `messages`, `model`, `path`, and `ghost` when only seance's archive still has
+it) plus `resume`, the shell command that reopens it (`seance resume ID` for a ghost);
 `search` adds `matched` (`details` or `text`) and `snippet`, and `show --json` adds `turns`
 (`role`: user / assistant / tool / info, `text`). Ids can be shortened to any unique prefix.
 `search` exits 1 when nothing matches. Run without a terminal, bare `seance` says how to
@@ -153,6 +189,7 @@ hide = ["sd"]                 # agents left out of the list and the new-session 
 preview = true                # show the preview pane on start
 mouse = true                  # clicks, wheel and drag-to-copy; false leaves the mouse to the terminal
 return = true                 # back to seance when the agent exits; false hands over for good (--once)
+archive = true                # keep a compressed copy of every session; false: no archive, no ghosts
 
 [agents.claude]
 command = "claude"            # program to run

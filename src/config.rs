@@ -5,6 +5,7 @@
 //! preview = true                # show the preview pane on start
 //! mouse = true                  # clicks, wheel and drag-to-copy (false: terminal selection)
 //! return = true                 # back to seance when the agent exits (false: like --once)
+//! archive = true                # keep a compressed copy of every session (false: don't)
 //!
 //! [agents.claude]
 //! command = "claude"            # program to run (a name on PATH or a full path)
@@ -28,6 +29,9 @@ pub struct Config {
     /// over for good, as `--once` does.
     #[serde(rename = "return")]
     pub return_to_seance: Option<bool>,
+    /// Keep every session in seance's own archive (default true), so it outlives the agent's
+    /// logs and can be reopened with any agent.
+    pub archive: Option<bool>,
     pub agents: HashMap<String, AgentConfig>,
 }
 
@@ -52,6 +56,10 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(anyhow::anyhow!("{}: {e}", path.display())),
         }
+    }
+
+    pub fn archive(&self) -> bool {
+        self.archive.unwrap_or(true)
     }
 
     pub fn hidden(&self, a: Agent) -> bool {

@@ -28,10 +28,12 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    archive,
     config::Config,
     folders::{self, Browser, Row},
     launch::{self, Plan},
     model::{Agent, Role, Session, Turn},
+    redeploy::{self, How},
     search,
     select::{self, PLine, Pos},
     sources::{self, FileCache},
@@ -88,6 +90,9 @@ struct AgentMenu {
     rows: Vec<Agent>,
     filter: String,
     cursor: usize,
+    /// Opening this session with the chosen agent (and how each would take it), instead of
+    /// starting a new session.
+    with: Option<(Session, HashMap<Agent, How>)>,
 }
 
 impl AgentMenu {
@@ -198,6 +203,13 @@ struct App {
     settled: bool,
     /// The last Ctrl+C / Ctrl+D and when, so a second one in time quits.
     quit_armed: Option<(char, Instant)>,
+    /// Every session in seance's archive (and every one seen since), for listing the ones
+    /// their agent has deleted. Empty with the archive off.
+    archived: HashMap<Key, Session>,
+    /// Agents whose last scan worked: only their missing sessions are ghosts.
+    scanned_ok: HashSet<Agent>,
+    /// Sessions to archive, with the agents they are all of; None with the archive off.
+    archive_tx: Option<Sender<(Vec<Session>, Vec<Agent>)>>,
 }
 
 pub fn run(start: Start) -> Result<Option<Plan>> {
@@ -224,6 +236,22 @@ pub fn run(start: Start) -> Result<Option<Plan>> {
         .into_iter()
         .map(|a| (a, launch::which(&start.cfg.program(a)).is_some()))
         .collect();
+    let (archived, archive_tx) = if start.cfg.archive() {
+        let archived = archive::Archive::open()
+            .and_then(|a| a.sessions())
+            .unwrap_or_else(|e| {
+                crate::syslog::warning(&format!("archive: {e:#}"));
+                vec![]
+            })
+            .into_iter()
+            .map(|s| (key(&s), s))
+            .collect();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || archive_worker(rx));
+        (archived, Some(tx))
+    } else {
+        (HashMap::new(), None)
+    };
     let mut app = App {
         show_preview: start.cfg.preview.unwrap_or(true),
         cfg: start.cfg,
@@ -265,6 +293,9 @@ pub fn run(start: Start) -> Result<Option<Plan>> {
         touched: false,
         settled: false,
         quit_armed: None,
+        archived,
+        scanned_ok: HashSet::new(),
+        archive_tx,
     };
     app.rescan();
     if let Some((msg, bad)) = start.notice {
@@ -350,6 +381,19 @@ fn index_worker(
         pending.store(0, Ordering::Relaxed);
         if done.send(()).is_err() {
             return;
+        }
+    }
+}
+
+/// Keeps seance's archive current with what the scans find.
+fn archive_worker(rx: Receiver<(Vec<Session>, Vec<Agent>)>) {
+    let mut a = match archive::Archive::open() {
+        Ok(a) => a,
+        Err(e) => return crate::syslog::warning(&format!("archive: {e:#}")),
+    };
+    while let Ok((live, scanned)) = rx.recv() {
+        if let Err(e) = a.sync(&live, &scanned) {
+            crate::syslog::warning(&format!("archive: {e:#}"));
         }
     }
 }
@@ -448,8 +492,15 @@ impl App {
                             .filter(|s| before.get(&key(s)) != Some(&(s.updated, s.messages)))
                             .cloned(),
                     );
+                    self.scanned_ok.insert(agent);
+                    if self.settled {
+                        self.archive(list.clone(), vec![agent]);
+                    }
                     self.sessions.retain(|s| s.agent != agent);
                     self.sessions.extend(list);
+                    if self.settled {
+                        self.haunt(&[agent]);
+                    }
                     changed = true;
                 }
                 Err(e) => crate::syslog::warning(&format!("{}: {e}", agent.key())),
@@ -500,6 +551,12 @@ impl App {
             }
             if self.scanning == 0 && !self.settled {
                 self.settled = true;
+                // Everything is listed: archive it, and list what the agents have lost.
+                let ok: Vec<Agent> = self.scanned_ok.iter().copied().collect();
+                self.archive(self.sessions.clone(), ok.clone());
+                self.haunt(&ok);
+                self.sessions.sort_by_key(|s| std::cmp::Reverse(s.updated));
+                self.refilter();
                 // Everything is listed: bring the full-text index up to date.
                 let _ = self.index_tx.send(self.sessions.clone());
             }
@@ -540,6 +597,32 @@ impl App {
             act = true;
         }
         act
+    }
+
+    /// Hands sessions to the archive worker (all of `agents`' live sessions).
+    fn archive(&mut self, live: Vec<Session>, agents: Vec<Agent>) {
+        let Some(tx) = &self.archive_tx else { return };
+        for s in live.iter().filter(|s| !s.ghost) {
+            self.archived.insert(key(s), s.clone());
+        }
+        let _ = tx.send((live, agents));
+    }
+
+    /// Lists, as ghosts, the archived sessions of `agents` that their agent no longer has.
+    fn haunt(&mut self, agents: &[Agent]) {
+        if self.archived.is_empty() {
+            return;
+        }
+        let live: HashSet<Key> = self.sessions.iter().filter(|s| !s.ghost).map(key).collect();
+        self.sessions
+            .retain(|s| !(s.ghost && agents.contains(&s.agent)));
+        for s in self.archived.values() {
+            if agents.contains(&s.agent) && !live.contains(&key(s)) {
+                let mut g = s.clone();
+                g.ghost = true;
+                self.sessions.push(g);
+            }
+        }
     }
 
     fn in_here(&self, s: &Session) -> bool {
@@ -668,7 +751,51 @@ impl App {
             rows,
             filter: String::new(),
             cursor,
+            with: None,
         }));
+    }
+
+    /// The "open with" menu for the highlighted session: every agent that can take it.
+    fn open_with_menu(&mut self) {
+        let Some(s) = self.selected().cloned() else {
+            return;
+        };
+        let hows: HashMap<Agent, How> = redeploy::targets(&s)
+            .into_iter()
+            .filter(|(a, _)| !self.cfg.hidden(*a))
+            .collect();
+        let mut rows: Vec<Agent> = Agent::ALL
+            .into_iter()
+            .filter(|a| hows.contains_key(a))
+            .collect();
+        rows.sort_by_key(|a| !self.installed.get(a).copied().unwrap_or(false));
+        // Start on the session's own agent when it can take it, else on the first other.
+        let cursor = rows.iter().position(|a| *a == s.agent).unwrap_or(0);
+        self.overlay = Some(Overlay::Agents(AgentMenu {
+            rows,
+            filter: String::new(),
+            cursor,
+            with: Some((s, hows)),
+        }));
+    }
+
+    /// Opens `s` with `target`: resumes, restores, writes or hands off as needed.
+    fn open_with(&mut self, s: &Session, target: Agent) {
+        if !self.installed.get(&target).copied().unwrap_or(false) {
+            let program = self.cfg.program(target);
+            return self.notice(
+                format!("{} is not installed (no `{program}` on PATH)", target.key()),
+                Tone::Bad,
+            );
+        }
+        match redeploy::open(&self.cfg, s, target, &self.launch_dir) {
+            Ok((plan, how)) => {
+                crate::syslog::info(&redeploy::describe(s, target, how, &plan));
+                self.plan = Some(plan);
+                self.quit = true;
+            }
+            Err(e) => self.notice(format!("{e:#}"), Tone::Bad),
+        }
     }
 
     fn recent_dirs(&self) -> Vec<PathBuf> {
@@ -708,6 +835,20 @@ impl App {
         let Some(s) = self.selected().cloned() else {
             return self.open_new(self.tab);
         };
+        if s.ghost {
+            // Its own agent takes it back if it can; otherwise choose who gets it.
+            if redeploy::targets(&s).iter().any(|(a, _)| *a == s.agent) {
+                return self.open_with(&s, s.agent);
+            }
+            self.open_with_menu();
+            return self.notice(
+                format!(
+                    "{} deleted this session and can't take it back: pick an agent for it",
+                    s.agent.key()
+                ),
+                Tone::Info,
+            );
+        }
         if !self.installed.get(&s.agent).copied().unwrap_or(false) {
             let program = self.cfg.program(s.agent);
             return self.notice(
@@ -978,7 +1119,11 @@ impl App {
 
     fn copy_command(&mut self) {
         let Some(s) = self.selected() else { return };
-        let cmd = launch::resume(&self.cfg, s, &self.launch_dir).shell();
+        let cmd = if s.ghost {
+            format!("seance resume {}", s.id)
+        } else {
+            launch::resume(&self.cfg, s, &self.launch_dir).shell()
+        };
         match crate::clipboard::copy(&cmd) {
             Ok(via) => self.notice(format!("copied via {via}: {cmd}"), Tone::Info),
             Err(e) => self.notice(format!("copy failed: {e:#}"), Tone::Bad),
@@ -1048,14 +1193,19 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(&a) = vis.get(m.cursor) {
-                    let dir = self.launch_dir.clone();
-                    self.start_new(a, &dir);
+                    if let Some((s, _)) = &m.with {
+                        let s = s.clone();
+                        self.open_with(&s, a);
+                    } else {
+                        let dir = self.launch_dir.clone();
+                        self.start_new(a, &dir);
+                    }
                     if self.quit {
                         return;
                     }
                 }
             }
-            KeyCode::Tab | KeyCode::Right => {
+            KeyCode::Tab | KeyCode::Right if m.with.is_none() => {
                 if let Some(&a) = vis.get(m.cursor) {
                     let browser = Browser::new(&self.launch_dir, self.recent_dirs());
                     self.overlay = Some(Overlay::Folder { agent: a, browser });
@@ -1177,6 +1327,7 @@ impl App {
             }
             KeyCode::Char('y') if ctrl => self.copy_preview(),
             KeyCode::Char('e') if ctrl => self.copy_command(),
+            KeyCode::Char('t') if ctrl => self.open_with_menu(),
             KeyCode::Char('f') if ctrl => {
                 // New session with the highlighted agent, choosing a folder.
                 let agent = self
@@ -1425,7 +1576,10 @@ impl App {
                 let pad = w.saturating_sub(3 + title.width() + when.width() + 1);
                 let installed = self.installed.get(&s.agent).copied().unwrap_or(false);
                 let l1 = Line::from(vec![
-                    Span::styled("● ", Style::default().fg(s.agent.color())),
+                    Span::styled(
+                        if s.ghost { "◌ " } else { "● " },
+                        Style::default().fg(s.agent.color()),
+                    ),
                     Span::styled(
                         title,
                         if sel {
@@ -1442,6 +1596,9 @@ impl App {
                     Style::default().fg(if installed { s.agent.color() } else { DIM }),
                 )];
                 let mut rest = Vec::new();
+                if s.ghost {
+                    rest.push("archived".to_string());
+                }
                 if let Some(c) = &s.cwd {
                     rest.push(tilde(c));
                 }
@@ -1581,9 +1738,16 @@ impl App {
             push(m.clone());
         }
         head.push(Line::from(facts));
-        let plan = launch::resume(&self.cfg, &s, &self.launch_dir);
+        let shown = if s.ghost {
+            format!(
+                "{} deleted it; seance kept it: ↵ brings it back · ^T opens it elsewhere",
+                s.agent.key()
+            )
+        } else {
+            launch::resume(&self.cfg, &s, &self.launch_dir).display()
+        };
         // Clickable: copies the full command (folder and whole id), even when this is cut short.
-        let cmd = fit(&plan.display(), w.saturating_sub(4));
+        let cmd = fit(&shown, w.saturating_sub(4));
         let pad = w.saturating_sub(2 + cmd.width() + 1);
         self.hits.borrow_mut().resume = Rect {
             x: inner.x,
@@ -1755,6 +1919,7 @@ impl App {
             return;
         }
         let keys: &[(&str, &str)] = match &self.overlay {
+            Some(Overlay::Agents(m)) if m.with.is_some() => &[("↵", "open with"), ("esc", "back")],
             Some(Overlay::Agents(_)) => {
                 &[("↵", "start here"), ("⇥", "pick folder"), ("esc", "back")]
             }
@@ -1770,6 +1935,7 @@ impl App {
                 ("↵", "resume"),
                 ("^N", "new"),
                 ("^F", "new in folder"),
+                ("^T", "open with"),
                 ("⇥", "agent"),
                 ("^O", "here only"),
                 ("PgUp/Dn", "scroll"),
@@ -1796,7 +1962,10 @@ impl App {
             });
         let area = centered(f.area(), 64, vis.len() as u16 + 5);
         f.render_widget(Clear, area);
-        let title = format!(" new session in {} ", tilde(&self.launch_dir));
+        let title = match &m.with {
+            Some((s, _)) => format!(" open “{}” with ", fit(&s.title, 40)),
+            None => format!(" new session in {} ", tilde(&self.launch_dir)),
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(ACCENT))
@@ -1831,8 +2000,11 @@ impl App {
             } else {
                 Style::default()
             };
+            let how = m.with.as_ref().and_then(|(_, h)| h.get(a));
             let right = if !ok {
                 "not installed".to_string()
+            } else if let Some(h) = how {
+                h.label().to_string()
             } else if n > 0 {
                 format!("{n} sessions")
             } else {
@@ -2254,6 +2426,11 @@ fn draw_help(f: &mut Frame) {
             "^E",
             "copy the resume command (or click the ↵ line above the preview)",
         ),
+        (
+            "^T",
+            "open the session with any agent (whole history, or a handoff)",
+        ),
+        ("◌", "archived: its agent deleted it; Enter restores it"),
         ("^R", "rescan"),
         ("^U", "clear the filter"),
         ("Esc", "clear the filter, then quit"),

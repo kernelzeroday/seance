@@ -1,5 +1,5 @@
-//! Readers for each agent's session store. Every reader is read-only: seance never writes to
-//! another program's files or databases.
+//! Readers for each agent's session store. Every reader is read-only: seance never changes
+//! another program's files or databases (`crate::redeploy` only ever adds new session files).
 //!
 //! File-per-session stores (claude, codex, pi, omp, sd, fx) are parsed in parallel and the
 //! results cached by path, size and modification time, so a rescan only reads what changed.
@@ -39,6 +39,16 @@ pub const MAX_TURNS: usize = 400;
 /// The longest a single turn's text gets in a preview.
 pub const MAX_TURN_CHARS: usize = 6000;
 
+/// Where Claude Code keeps its sessions, one folder per working directory.
+pub fn claude_root() -> PathBuf {
+    claude::root()
+}
+
+/// Where pi, oh-my-pi or tengu keep their sessions.
+pub fn pilike_root(agent: Agent) -> PathBuf {
+    pilike::root(agent)
+}
+
 pub fn home() -> PathBuf {
     crate::text::home().unwrap_or_else(|| "/".into())
 }
@@ -52,6 +62,7 @@ pub fn scan(agent: Agent, cache: &FileCache) -> Result<Vec<Session>> {
         Agent::Agy => agy::scan(),
         Agent::Omp => pilike::scan(Agent::Omp, cache),
         Agent::Pi => pilike::scan(Agent::Pi, cache),
+        Agent::Tengu => pilike::scan(Agent::Tengu, cache),
         Agent::Hermes => hermes::scan(),
         Agent::Fx => fx::scan(),
         Agent::Goose => goose::scan(),
@@ -78,12 +89,15 @@ pub fn transcript(s: &Session) -> Result<Vec<Turn>> {
 
 /// The whole conversation of `s`, oldest turn first, untrimmed (for search and `show`).
 pub fn raw_transcript(s: &Session) -> Result<Vec<Turn>> {
+    if s.ghost {
+        return crate::archive::ghost_turns(s);
+    }
     let turns = match s.agent {
         Agent::Claude => claude::transcript(s),
         Agent::Claurst => claurst::transcript(s),
         Agent::Codex => codex::transcript(s),
         Agent::Agy => agy::transcript(s),
-        Agent::Omp | Agent::Pi => pilike::transcript(s),
+        Agent::Omp | Agent::Pi | Agent::Tengu => pilike::transcript(s),
         Agent::Hermes => hermes::transcript(s),
         Agent::Fx => fx::transcript(s),
         Agent::Goose => goose::transcript(s),
@@ -167,7 +181,7 @@ pub fn watches(agent: Agent) -> Vec<Watch> {
             }),
             w(agy::root(), false, |p| name(p) == "history.jsonl"),
         ],
-        Agent::Omp | Agent::Pi => vec![w(pilike::root(agent), true, jsonl)],
+        Agent::Omp | Agent::Pi | Agent::Tengu => vec![w(pilike::root(agent), true, jsonl)],
         Agent::Hermes => vec![w(parent(hermes::db()), false, |p| sqlite(p, "state.db"))],
         Agent::Fx => vec![w(fx::root(), true, |p| {
             matches!(name(p), "index.jsonl" | "log.jsonl")
@@ -490,5 +504,10 @@ pub fn open_db(path: &Path) -> Result<rusqlite::Connection> {
 
 /// Turns a stored title or prompt into a list title.
 pub fn titleize(s: &str) -> String {
+    // A session seance moved here opens with a note about that; the title is what follows.
+    let s = match s.strip_prefix(crate::redeploy::NOTE) {
+        Some(rest) => rest.split_once("]\n\n").map_or(rest, |(_, after)| after),
+        None => s,
+    };
     crate::text::one_line(&crate::text::strip_tags(s), 200)
 }

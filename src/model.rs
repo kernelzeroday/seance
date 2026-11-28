@@ -20,10 +20,11 @@ pub enum Agent {
     Opencode,
     Sparkle,
     Sd,
+    Tengu,
 }
 
 impl Agent {
-    pub const ALL: [Agent; 12] = [
+    pub const ALL: [Agent; 13] = [
         Agent::Claude,
         Agent::Claurst,
         Agent::Codex,
@@ -36,6 +37,7 @@ impl Agent {
         Agent::Opencode,
         Agent::Sparkle,
         Agent::Sd,
+        Agent::Tengu,
     ];
 
     /// The short name used on screen, on the command line and in the config.
@@ -53,6 +55,7 @@ impl Agent {
             Agent::Opencode => "opencode",
             Agent::Sparkle => "sparkle",
             Agent::Sd => "sd",
+            Agent::Tengu => "tengu",
         }
     }
 
@@ -83,6 +86,7 @@ impl Agent {
             Agent::Opencode => "OpenCode",
             Agent::Sparkle => "sparkle chat",
             Agent::Sd => "sd (stable-diffusion.cpp)",
+            Agent::Tengu => "Tengu pentest cockpit",
         }
     }
 
@@ -100,6 +104,7 @@ impl Agent {
             Agent::Opencode => (200, 205, 215),
             Agent::Sparkle => (255, 156, 203),
             Agent::Sd => (86, 212, 160),
+            Agent::Tengu => (239, 68, 68),
         };
         Color::Rgb(r, g, b)
     }
@@ -144,6 +149,7 @@ impl Agent {
             Agent::Opencode => vec!["--session".into(), id],
             Agent::Sparkle => vec!["chat".into(), "--cid".into(), id],
             Agent::Sd => vec!["--resume".into(), id],
+            Agent::Tengu => vec!["--resume".into(), id],
         };
         v
     }
@@ -171,6 +177,9 @@ pub struct Session {
     /// The file or database the session lives in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    /// Only in seance's archive: the agent no longer has it (see `crate::archive`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ghost: bool,
 }
 
 impl Session {
@@ -192,7 +201,8 @@ impl Session {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
     Assistant,
@@ -201,7 +211,7 @@ pub enum Role {
     Info,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
     pub role: Role,
     pub text: String,

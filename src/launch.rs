@@ -24,7 +24,7 @@ pub struct Plan {
 }
 
 /// Where a session should be reopened: its own directory if it still exists, else `fallback`.
-fn session_dir(s: &Session, fallback: &Path) -> PathBuf {
+pub fn session_dir(s: &Session, fallback: &Path) -> PathBuf {
     s.cwd
         .as_ref()
         .filter(|d| d.is_dir())
