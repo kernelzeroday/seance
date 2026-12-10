@@ -58,6 +58,7 @@ fn prompt_args(a: Agent, prompt: String) -> Option<Vec<String>> {
     Some(match a {
         Agent::Claude | Agent::Codex | Agent::Fx | Agent::Pi | Agent::Omp => vec![prompt],
         Agent::Opencode => vec!["--prompt".into(), prompt],
+        Agent::Hermes => vec!["chat".into(), "--query".into(), prompt],
         Agent::Agy => vec!["-i".into(), prompt],
         _ => return None,
     })
@@ -613,8 +614,13 @@ mod tests {
         assert_eq!(how(&g, Agent::Codex, false), Some(How::Resume));
         assert_eq!(how(&g, Agent::Claude, false), Some(How::Native));
         assert_eq!(how(&g, Agent::Opencode, false), Some(How::Handoff));
-        assert_eq!(how(&g, Agent::Goose, false), None);
+        assert_eq!(how(&g, Agent::Hermes, false), Some(How::Handoff));
+        g.agent = Agent::Hermes;
+        assert_eq!(how(&g, Agent::Hermes, false), Some(How::Resume));
         g.ghost = true;
+        assert_eq!(how(&g, Agent::Hermes, false), Some(How::Handoff));
+        g.agent = Agent::Codex;
+        assert_eq!(how(&g, Agent::Goose, false), None);
         g.path = Some("/nonexistent/seance/x.jsonl".into());
         assert_eq!(how(&g, Agent::Codex, true), Some(How::Restore));
         // A ghost codex session without its file: codex gets the transcript instead.

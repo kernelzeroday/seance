@@ -88,7 +88,7 @@ that way, so seance asks which agent should take it.
 | to                     | how                                                                 |
 |------------------------|---------------------------------------------------------------------|
 | claude, pi, omp        | **full history**: written as a new session in that agent's own format and resumed, the whole conversation in context |
-| codex, opencode, fx, agy | **handoff**: the conversation goes to `~/.local/share/seance/handoff/AGENT-ID.md`, and the agent starts a new session asked to read it |
+| codex, opencode, fx, agy, hermes | **handoff**: the conversation goes to `~/.local/share/seance/handoff/AGENT-ID.md`, and the agent starts a new session asked to read it |
 | its own agent          | resume, or restore if the agent deleted it                          |
 
 Tool calls travel as one-line notes (`[tool: bash  ls]`); their output is not carried over.
