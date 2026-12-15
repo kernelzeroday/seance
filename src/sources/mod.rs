@@ -1,5 +1,6 @@
 //! Readers for each agent's session store. Every reader is read-only: seance never changes
-//! another program's files or databases (`crate::redeploy` only ever adds new session files).
+//! another program's files or databases (`crate::redeploy` only ever adds new session files or
+//! new conversation rows in sparkle's database).
 //!
 //! File-per-session stores (claude, codex, pi, omp, sd, fx) are parsed in parallel and the
 //! results cached by path, size and modification time, so a rescan only reads what changed.
@@ -14,7 +15,7 @@ mod hermes;
 mod opencode;
 mod pilike;
 mod sd;
-mod sparkle;
+pub(crate) mod sparkle;
 
 use std::{
     collections::HashMap,
@@ -121,6 +122,7 @@ pub fn raw_transcript(s: &Session) -> Result<Vec<Turn>> {
             _ => merged.push(Turn {
                 role: t.role,
                 text: t.text.trim().to_string(),
+                compaction: t.compaction,
             }),
         }
     }

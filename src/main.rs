@@ -3,6 +3,7 @@
 
 mod archive;
 mod clipboard;
+mod compact;
 mod config;
 mod folders;
 mod launch;
@@ -53,7 +54,8 @@ use crate::{
                   JSON results carry `resume`: the shell command that reopens the session.\n\n\
                   seance keeps a compressed copy of every session (~/.local/share/seance/archive.db),\n\
                   so sessions an agent deletes stay listed (`ghost`) and can still be resumed, and\n\
-                  any session can move to another agent: seance open ID --with AGENT"
+                  any session can move to another agent: seance open ID --with AGENT\n\
+                  Add --compact (auto, shake[:N], trim[:N]) to open a smaller conversation."
 )]
 struct Cli {
     /// Start with this filter typed in
@@ -122,13 +124,16 @@ enum Cmd {
     /// Resume a session by id (a unique prefix is enough); one its agent deleted is restored
     /// from seance's archive first
     Resume { id: String },
-    /// Open a session with another agent: AGENT gets the whole conversation
+    /// Open a session with another agent: AGENT gets the conversation (compacted with --compact)
     #[command(alias = "redeploy")]
     Open {
         id: String,
         /// The agent to open it with
         #[arg(short, long = "with", value_name = "AGENT")]
         with: String,
+        /// Compact before opening: auto (reuse summary or shake), shake[:N] or trim[:N]
+        #[arg(long, value_name = "METHOD", num_args = 0..=1, default_missing_value = "auto")]
+        compact: Option<String>,
     },
     /// Bring seance's archive of every session up to date and show what it holds
     Archive,
@@ -264,11 +269,12 @@ fn open_with(
     target: Agent,
     here: &std::path::Path,
     print: bool,
+    compact: compact::Compact,
 ) -> Result<()> {
-    let (plan, how) = redeploy::open(cfg, s, target, here)?;
+    let (plan, how) = redeploy::open(cfg, s, target, here, compact)?;
     eprintln!(
         "\x1b[38;2;255;160;200m☽\x1b[0m {}",
-        redeploy::describe(s, target, how, &plan)
+        redeploy::describe(s, target, how, &plan, compact)
     );
     run_plan(plan, print)
 }
@@ -369,7 +375,7 @@ fn real_main() -> Result<()> {
             }
             // Gone from its agent: its own agent if it can take it back, else say who can.
             match redeploy::how(s, s.agent, true) {
-                Some(_) => open_with(&cfg, s, s.agent, &here, cli.print),
+                Some(_) => open_with(&cfg, s, s.agent, &here, cli.print, compact::Compact::Off),
                 None => bail!(
                     "{} no longer has {} and can't be handed it back; open it with another                      agent: seance open {} --with AGENT ({})",
                     s.agent.key(),
@@ -383,11 +389,19 @@ fn real_main() -> Result<()> {
                 ),
             }
         }
-        Some(Cmd::Open { id, with }) => {
+        Some(Cmd::Open {
+            id,
+            with,
+            compact: spec,
+        }) => {
             let target = parse_agent(&with)?;
+            let mode = match spec {
+                Some(spec) => compact::Compact::parse(&spec)?,
+                None => compact::Compact::Off,
+            };
             let all = scan_all(&cfg);
             let s = find(&all, &id)?;
-            open_with(&cfg, s, target, &here, cli.print)
+            open_with(&cfg, s, target, &here, cli.print, mode)
         }
         Some(Cmd::Archive) => {
             if !cfg.archive() {
@@ -446,6 +460,7 @@ fn real_main() -> Result<()> {
                             model::Role::Assistant => "assistant",
                             model::Role::Tool => "tool",
                             model::Role::Info => "info",
+                            model::Role::Compaction => "compaction",
                         };
                         serde_json::json!({ "role": role, "text": t.text })
                     })

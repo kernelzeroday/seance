@@ -29,6 +29,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     archive,
+    compact::Compact,
     config::Config,
     folders::{self, Browser, Row},
     launch::{self, Plan},
@@ -93,6 +94,8 @@ struct AgentMenu {
     /// Opening this session with the chosen agent (and how each would take it), instead of
     /// starting a new session.
     with: Option<(Session, HashMap<Agent, How>)>,
+    /// How to compact the conversation when opening it with another agent.
+    compact: Compact,
 }
 
 impl AgentMenu {
@@ -752,6 +755,7 @@ impl App {
             filter: String::new(),
             cursor,
             with: None,
+            compact: Compact::Off,
         }));
     }
 
@@ -776,11 +780,12 @@ impl App {
             filter: String::new(),
             cursor,
             with: Some((s, hows)),
+            compact: Compact::Off,
         }));
     }
 
     /// Opens `s` with `target`: resumes, restores, writes or hands off as needed.
-    fn open_with(&mut self, s: &Session, target: Agent) {
+    fn open_with(&mut self, s: &Session, target: Agent, compact: Compact) {
         if !self.installed.get(&target).copied().unwrap_or(false) {
             let program = self.cfg.program(target);
             return self.notice(
@@ -788,9 +793,9 @@ impl App {
                 Tone::Bad,
             );
         }
-        match redeploy::open(&self.cfg, s, target, &self.launch_dir) {
+        match redeploy::open(&self.cfg, s, target, &self.launch_dir, compact) {
             Ok((plan, how)) => {
-                crate::syslog::info(&redeploy::describe(s, target, how, &plan));
+                crate::syslog::info(&redeploy::describe(s, target, how, &plan, compact));
                 self.plan = Some(plan);
                 self.quit = true;
             }
@@ -838,7 +843,7 @@ impl App {
         if s.ghost {
             // Its own agent takes it back if it can; otherwise choose who gets it.
             if redeploy::targets(&s).iter().any(|(a, _)| *a == s.agent) {
-                return self.open_with(&s, s.agent);
+                return self.open_with(&s, s.agent, Compact::Off);
             }
             self.open_with_menu();
             return self.notice(
@@ -1195,7 +1200,7 @@ impl App {
                 if let Some(&a) = vis.get(m.cursor) {
                     if let Some((s, _)) = &m.with {
                         let s = s.clone();
-                        self.open_with(&s, a);
+                        self.open_with(&s, a, m.compact);
                     } else {
                         let dir = self.launch_dir.clone();
                         self.start_new(a, &dir);
@@ -1204,6 +1209,9 @@ impl App {
                         return;
                     }
                 }
+            }
+            KeyCode::Tab | KeyCode::Right if m.with.is_some() => {
+                m.compact = m.compact.next();
             }
             KeyCode::Tab | KeyCode::Right if m.with.is_none() => {
                 if let Some(&a) = vis.get(m.cursor) {
@@ -1919,7 +1927,9 @@ impl App {
             return;
         }
         let keys: &[(&str, &str)] = match &self.overlay {
-            Some(Overlay::Agents(m)) if m.with.is_some() => &[("↵", "open with"), ("esc", "back")],
+            Some(Overlay::Agents(m)) if m.with.is_some() => {
+                &[("↵", "open with"), ("⇥", "compact"), ("esc", "back")]
+            }
             Some(Overlay::Agents(_)) => {
                 &[("↵", "start here"), ("⇥", "pick folder"), ("esc", "back")]
             }
@@ -1963,7 +1973,15 @@ impl App {
         let area = centered(f.area(), 64, vis.len() as u16 + 5);
         f.render_widget(Clear, area);
         let title = match &m.with {
-            Some((s, _)) => format!(" open “{}” with ", fit(&s.title, 40)),
+            Some((s, _)) => {
+                let mode = if m.compact.on() {
+                    format!(" · {}", m.compact.label())
+                } else {
+                    String::new()
+                };
+                let budget = 62usize.saturating_sub(14 + mode.width()).min(40);
+                format!(" open “{}” with{mode} ", fit(&s.title, budget))
+            }
             None => format!(" new session in {} ", tilde(&self.launch_dir)),
         };
         let block = Block::bordered()
@@ -2320,6 +2338,50 @@ fn render_turns(turns: &[Turn], s: &Session, width: usize) -> Vec<PLine> {
                     }
                 }
             }
+            Role::Compaction => {
+                let method = t
+                    .compaction
+                    .as_ref()
+                    .and_then(|c| c.method.as_deref())
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty());
+                let mut label = match method {
+                    Some(m) => format!("compacted ({m})"),
+                    None => "compacted".to_string(),
+                };
+                if let Some(info) = t.compaction.as_ref()
+                    && info.tokens_before > 0
+                {
+                    label.push_str(&format!(
+                        " · ~{} → ~{} tokens",
+                        info.tokens_before, info.tokens_after
+                    ));
+                }
+                push(
+                    &mut out,
+                    Span::styled("── ", Style::default().fg(FAINT)),
+                    label.clone(),
+                    label,
+                    Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+                    false,
+                    n,
+                    true,
+                );
+                for raw in t.text.lines() {
+                    for (j, l) in wrap(raw, body_w).into_iter().enumerate() {
+                        push(
+                            &mut out,
+                            Span::styled("│ ", Style::default().fg(FAINT)),
+                            l.clone(),
+                            l,
+                            Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+                            j > 0,
+                            n,
+                            false,
+                        );
+                    }
+                }
+            }
             Role::Tool => {
                 let lines: Vec<&str> = t.text.lines().collect();
                 let shown = lines.len().min(6);
@@ -2428,7 +2490,7 @@ fn draw_help(f: &mut Frame) {
         ),
         (
             "^T",
-            "open the session with any agent (whole history, or a handoff)",
+            "open the session with any agent; Tab there cycles full / compacted",
         ),
         ("◌", "archived: its agent deleted it; Enter restores it"),
         ("^R", "rescan"),

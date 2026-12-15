@@ -209,12 +209,29 @@ pub enum Role {
     Tool,
     /// Notes such as model switches or errors.
     Info,
+    /// A summary standing in for earlier turns, kept for display and transfer.
+    Compaction,
+}
+
+/// How a compaction entry reduced the conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compaction {
+    /// `summary`, `handoff`, `shake`, `trim`, or absent in older databases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub tokens_before: u64,
+    #[serde(default)]
+    pub tokens_after: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
     pub role: Role,
     pub text: String,
+    /// Set on `Role::Compaction` turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<Compaction>,
 }
 
 impl Turn {
@@ -222,6 +239,15 @@ impl Turn {
         Turn {
             role,
             text: text.into(),
+            compaction: None,
+        }
+    }
+
+    pub fn summary(text: impl Into<String>, info: Compaction) -> Turn {
+        Turn {
+            role: Role::Compaction,
+            text: text.into(),
+            compaction: Some(info),
         }
     }
 }
@@ -243,6 +269,19 @@ pub fn plain(s: &Session, turns: &[Turn]) -> String {
             Role::Assistant => s.agent.key(),
             Role::Tool => "tool",
             Role::Info => "·",
+            Role::Compaction => match t
+                .compaction
+                .as_ref()
+                .and_then(|c| c.method.as_deref())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                Some(method) => {
+                    out.push_str(&format!("\n[compacted ({method})]\n{}\n", t.text));
+                    continue;
+                }
+                None => "compacted",
+            },
         };
         out.push_str(&format!("\n[{who}]\n{}\n", t.text));
     }

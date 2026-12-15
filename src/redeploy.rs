@@ -5,11 +5,15 @@
 //! - **restore**: a ghost whose agent kept it in a file of its own: the archived file goes back
 //!   where it was, then the agent resumes it as usual.
 //! - **native**: the conversation is written as a new session in the target agent's own format
-//!   (Claude Code, pi, oh-my-pi), which then resumes it with the whole history in context.
+//!   (Claude Code, pi, oh-my-pi, sparkle), which then resumes it with the whole history in
+//!   context.
 //! - **handoff**: for agents whose sessions seance can't write, the conversation goes to a
-//!   Markdown file and the agent starts a new session asked to read it.
+//!   Markdown file and the agent starts a new session with it (sparkle gets it attached with
+//!   `-f`, since it has no tools to read a path).
 //!
-//! seance never changes another program's existing files: it only adds new session files.
+//! A `Compact` mode can reduce the conversation locally (reusing a sparkle summary, or applying
+//! `shake`/`trim`) before writing it. seance never changes another program's existing files: it
+//! only adds new session files, or new conversation rows in sparkle's database.
 
 use std::{
     fs,
@@ -21,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::{
+    compact::Compact,
     config::Config,
     launch::{self, Plan},
     model::{Agent, Role, Session, Turn},
@@ -49,7 +54,7 @@ impl How {
 
 /// Agents seance can write sessions for.
 fn native(a: Agent) -> bool {
-    matches!(a, Agent::Claude | Agent::Pi | Agent::Omp)
+    matches!(a, Agent::Claude | Agent::Pi | Agent::Omp | Agent::Sparkle)
 }
 
 /// The arguments that start `a` interactively with `prompt` as the first message, for agents
@@ -100,7 +105,13 @@ fn has_raw(s: &Session) -> bool {
 
 /// Prepares `s` to be opened with `target` (writing whatever files that takes) and returns
 /// the command to run and how it was done.
-pub fn open(cfg: &Config, s: &Session, target: Agent, fallback: &Path) -> Result<(Plan, How)> {
+pub fn open(
+    cfg: &Config,
+    s: &Session,
+    target: Agent,
+    fallback: &Path,
+    compact: Compact,
+) -> Result<(Plan, How)> {
     let raw = if s.ghost && target == s.agent {
         crate::archive::Archive::open()?.raw(s.agent, &s.id)?
     } else {
@@ -129,38 +140,84 @@ pub fn open(cfg: &Config, s: &Session, target: Agent, fallback: &Path) -> Result
             launch::resume(cfg, &back, fallback)
         }
         How::Native => {
-            let turns = sources::raw_transcript(s)?;
-            let new = match target {
-                Agent::Claude => write_claude(s, &turns, &dir)?,
-                Agent::Pi | Agent::Omp => write_pilike(target, s, &turns, &dir)?,
-                _ => unreachable!(),
-            };
-            crate::syslog::info(&format!(
-                "wrote {} session {} from {} {}",
-                target.key(),
-                new.id,
-                s.agent.key(),
-                s.id
-            ));
-            launch::resume(cfg, &new, &dir)
+            let turns = compact.apply(&sources::raw_transcript(s)?);
+            if target == Agent::Sparkle {
+                match write_sparkle(s, &turns, &dir) {
+                    Ok(new) => {
+                        crate::syslog::info(&format!(
+                            "wrote sparkle session {} from {} {}",
+                            new.id,
+                            s.agent.key(),
+                            s.id
+                        ));
+                        launch::resume(cfg, &new, &dir)
+                    }
+                    Err(e) => {
+                        // No usable sparkle database: fall back to a transcript attached with -f.
+                        crate::syslog::info(&format!(
+                            "could not write a sparkle session ({e:#}); handing off"
+                        ));
+                        return handoff(cfg, s, target, &turns, &dir);
+                    }
+                }
+            } else {
+                let new = match target {
+                    Agent::Claude => write_claude(s, &turns, &dir)?,
+                    Agent::Pi | Agent::Omp => write_pilike(target, s, &turns, &dir)?,
+                    _ => unreachable!(),
+                };
+                crate::syslog::info(&format!(
+                    "wrote {} session {} from {} {}",
+                    target.key(),
+                    new.id,
+                    s.agent.key(),
+                    s.id
+                ));
+                launch::resume(cfg, &new, &dir)
+            }
         }
         How::Handoff => {
-            let file = write_handoff(s)?;
-            let prompt = format!(
-                "This continues an earlier conversation I had with {} (session {}). Its \
-                 transcript is in {}. Read it, then tell me in a few lines where we left off \
-                 and wait for what I say next.",
-                s.agent.describe(),
-                s.id,
-                file.display()
-            );
-            let mut plan = launch::new(cfg, target, &dir);
-            plan.args
-                .extend(prompt_args(target, prompt).unwrap_or_default());
-            plan
+            let turns = compact.apply(&sources::raw_transcript(s)?);
+            return handoff(cfg, s, target, &turns, &dir);
         }
     };
     Ok((plan, how))
+}
+
+/// Starts `target` on a handoff transcript. Sparkle has no tools to read a file, so its
+/// transcript is attached to the first message with `-f`.
+fn handoff(
+    cfg: &Config,
+    s: &Session,
+    target: Agent,
+    turns: &[Turn],
+    dir: &Path,
+) -> Result<(Plan, How)> {
+    let file = write_handoff(s, turns)?;
+    let mut plan = launch::new(cfg, target, dir);
+    if target == Agent::Sparkle {
+        let prompt = format!(
+            "This continues an earlier conversation I had with {} (session {}). Its \
+             transcript is attached. Tell me in a few lines where we left off and wait \
+             for what I say next.",
+            s.agent.describe(),
+            s.id
+        );
+        plan.args
+            .extend(["-f".to_string(), file.display().to_string(), prompt]);
+    } else {
+        let prompt = format!(
+            "This continues an earlier conversation I had with {} (session {}). Its \
+             transcript is in {}. Read it, then tell me in a few lines where we left off \
+             and wait for what I say next.",
+            s.agent.describe(),
+            s.id,
+            file.display()
+        );
+        plan.args
+            .extend(prompt_args(target, prompt).unwrap_or_default());
+    }
+    Ok((plan, How::Handoff))
 }
 
 /// Creates `path` with `bytes`; never replaces an existing file.
@@ -204,19 +261,20 @@ fn uuid4() -> String {
 
 pub const NOTE: &str = "[seance: this conversation was moved here from";
 
+fn note(s: &Session) -> String {
+    format!(
+        "{NOTE} {} (session {}). Tool calls from there are shown as [tool: …] notes: \
+         a record of what was run, not a format to use.]",
+        s.agent.describe(),
+        s.id
+    )
+}
+
 /// The conversation as alternating user / assistant messages, starting with the user: tool
 /// calls become bracketed notes in the assistant's message, and a first note says where the
 /// conversation came from (so the model reads the notes as a record, not a format to copy).
 fn chat(s: &Session, turns: &[Turn]) -> Vec<(Role, String)> {
-    let mut out: Vec<(Role, String)> = vec![(
-        Role::User,
-        format!(
-            "{NOTE} {} (session {}). Tool calls from there are shown as [tool: …] notes: \
-             a record of what was run, not a format to use.]",
-            s.agent.describe(),
-            s.id
-        ),
-    )];
+    let mut out: Vec<(Role, String)> = vec![(Role::User, note(s))];
     for t in turns {
         let (role, text) = match t.role {
             // Moved before: the new note replaces the old one.
@@ -238,6 +296,10 @@ fn chat(s: &Session, turns: &[Turn]) -> Vec<(Role, String)> {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
+            Role::Compaction => (
+                Role::User,
+                format!("{}\n\n{}", sources::sparkle::SUMMARY_HEADER, t.text),
+            ),
             Role::Info => continue,
         };
         match out.last_mut() {
@@ -246,6 +308,47 @@ fn chat(s: &Session, turns: &[Turn]) -> Vec<(Role, String)> {
                 prev.push_str(&text);
             }
             _ => out.push((role, text)),
+        }
+    }
+    out
+}
+
+/// Like [`chat`], but keeps compaction entries as sparkle's own summary rows.
+fn sparkle_chat(s: &Session, turns: &[Turn]) -> Vec<Turn> {
+    let mut out: Vec<Turn> = vec![Turn::new(Role::User, note(s))];
+    for t in turns {
+        let next = match t.role {
+            Role::User if t.text.starts_with(NOTE) => Turn::new(
+                Role::User,
+                t.text
+                    .split_once("]\n\n")
+                    .map(|(_, rest)| rest.to_string())
+                    .unwrap_or_default(),
+            ),
+            Role::User | Role::Assistant => t.clone(),
+            Role::Tool => Turn::new(
+                Role::Assistant,
+                t.text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| format!("[tool: {}]", l.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Role::Compaction => {
+                out.push(t.clone());
+                continue;
+            }
+            Role::Info => continue,
+        };
+        match out.last_mut() {
+            Some(prev)
+                if prev.role == next.role && matches!(next.role, Role::User | Role::Assistant) =>
+            {
+                prev.text.push_str("\n\n");
+                prev.text.push_str(&next.text);
+            }
+            _ => out.push(next),
         }
     }
     out
@@ -276,13 +379,16 @@ fn session_for(agent: Agent, id: String, s: &Session, dir: &Path, path: PathBuf)
     }
 }
 
-/// Message timestamps: one second apart, ending now.
-fn clock(n: usize) -> impl FnMut() -> (String, i64) {
-    let now = std::time::SystemTime::now()
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let mut t = now - n as i64 * 1000;
+        .unwrap_or(0)
+}
+
+/// Message timestamps: one second apart, ending now.
+fn clock(n: usize) -> impl FnMut() -> (String, i64) {
+    let mut t = now_ms() - n as i64 * 1000;
     move || {
         t += 1000;
         (iso_ms(t), t)
@@ -413,6 +519,175 @@ fn write_pilike(agent: Agent, s: &Session, turns: &[Turn], dir: &Path) -> Result
     Ok(session_for(agent, id, s, dir, path))
 }
 
+/// Writes the conversation into sparkle's database as a new conversation.
+fn write_sparkle(s: &Session, turns: &[Turn], dir: &Path) -> Result<Session> {
+    write_sparkle_at(
+        &sources::sparkle::db(),
+        s,
+        turns,
+        dir,
+        &sources::sparkle::default_model(),
+    )
+}
+
+fn write_sparkle_at(
+    db: &Path,
+    s: &Session,
+    turns: &[Turn],
+    dir: &Path,
+    model: &str,
+) -> Result<Session> {
+    use rusqlite::{Connection, OpenFlags};
+    if !db.is_file() {
+        bail!("sparkle's database is not at {} yet", db.display());
+    }
+    let mut conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open {}", db.display()))?;
+    conn.busy_timeout(std::time::Duration::from_millis(500))?;
+    let schema_ok = {
+        let check = || -> rusqlite::Result<()> {
+            conn.prepare("SELECT id, title, model, created_ms, tip_id FROM conversations LIMIT 0")?;
+            conn.prepare(
+                "SELECT id, conversation_id, parent_id, role, content, model, created_ms,
+                        compacted_from, compaction_method, compaction_tokens_before,
+                        compaction_tokens_after
+                 FROM messages LIMIT 0",
+            )?;
+            Ok(())
+        };
+        check().is_ok()
+    };
+    if !schema_ok {
+        bail!("sparkle's database schema is older than seance expects");
+    }
+    let msgs = sparkle_chat(s, turns);
+    let id = ulid();
+    let created_ms = now_ms();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO conversations (id, title, model, created_ms, tip_id)
+         VALUES (?1, ?2, ?3, ?4, NULL)",
+        rusqlite::params![&id, &s.title, model, created_ms],
+    )?;
+    let mut parent: Option<String> = None;
+    let mut tick = clock(msgs.len());
+    for turn in &msgs {
+        let mid = ulid();
+        let (_, ms) = tick();
+        match turn.role {
+            Role::Compaction => {
+                let meta = turn.compaction.as_ref();
+                let method = meta
+                    .and_then(|c| c.method.as_deref())
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("summary");
+                let body = format!("{}\n\n{}", sources::sparkle::SUMMARY_HEADER, turn.text);
+                let (before, after) =
+                    meta.map_or((0, 0), |c| (c.tokens_before as i64, c.tokens_after as i64));
+                tx.execute(
+                    "INSERT INTO messages (id, conversation_id, parent_id, role, content, model,
+                                           created_ms, compacted_from, compaction_method,
+                                           compaction_tokens_before, compaction_tokens_after)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10)",
+                    rusqlite::params![
+                        &mid,
+                        &id,
+                        parent.as_deref(),
+                        "user",
+                        &body,
+                        ms,
+                        parent.as_deref(),
+                        method,
+                        before,
+                        after
+                    ],
+                )?;
+            }
+            _ => {
+                let role = if turn.role == Role::User {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let msg_model = (role == "assistant").then_some(model);
+                tx.execute(
+                    "INSERT INTO messages (id, conversation_id, parent_id, role, content, model,
+                                           created_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        &mid,
+                        &id,
+                        parent.as_deref(),
+                        role,
+                        &turn.text,
+                        msg_model,
+                        ms
+                    ],
+                )?;
+            }
+        }
+        parent = Some(mid);
+    }
+    let tip = parent.as_deref().context("nothing to write")?;
+    tx.execute(
+        "UPDATE conversations SET tip_id = ?2 WHERE id = ?1",
+        rusqlite::params![&id, tip],
+    )?;
+    tx.commit()?;
+    Ok(Session {
+        agent: Agent::Sparkle,
+        id,
+        title: s.title.clone(),
+        prompt: String::new(),
+        cwd: Some(dir.to_path_buf()),
+        updated: crate::text::now(),
+        messages: msgs.len(),
+        model: Some(model.to_string()),
+        branch: None,
+        path: Some(db.to_path_buf()),
+        ghost: false,
+    })
+}
+
+/// A lowercase ULID-like id: millisecond timestamp then 80 random bits, base32. Sparkle orders
+/// conversations by id, so newer conversations sort after older ones.
+fn ulid() -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        & 0xffff_ffff_ffff;
+    let mut random = [0u8; 10];
+    if fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random))
+        .is_err()
+    {
+        let mut x = (ms << 16) ^ (std::process::id() as u64);
+        for byte in &mut random {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *byte = x as u8;
+        }
+    }
+    let mut low: u128 = 0;
+    for byte in random {
+        low = (low << 8) | u128::from(byte);
+    }
+    let value = (u128::from(ms) << 80) | low;
+    let mut out = String::with_capacity(26);
+    out.push(ALPHABET[((value >> 125) & 0x1f) as usize] as char);
+    for i in (0..25).rev() {
+        out.push(ALPHABET[((value >> (i * 5)) & 0x1f) as usize] as char);
+    }
+    out
+}
+
 /// The (provider, model) pi or omp starts new sessions with, from its settings.
 fn default_model(agent: Agent) -> Option<(String, String)> {
     let home = crate::text::home()?;
@@ -469,8 +744,7 @@ fn handoff_dir() -> Result<PathBuf> {
 }
 
 /// The conversation as Markdown for an agent to read, under [`handoff_dir`].
-fn write_handoff(s: &Session) -> Result<PathBuf> {
-    let turns = sources::raw_transcript(s)?;
+fn write_handoff(s: &Session, turns: &[Turn]) -> Result<PathBuf> {
     let mut md = format!("# {}\n\n", s.title);
     md.push_str(&format!(
         "An earlier session with {} (`{}` session `{}`), kept by seance.\n\n",
@@ -486,12 +760,22 @@ fn write_handoff(s: &Session) -> Result<PathBuf> {
     }
     md.push_str(&format!("- Last active: {}\n\n", iso_ms(s.updated * 1000)));
     md.push_str("Tool calls are listed as one-line summaries; their output was not kept.\n");
-    for t in &turns {
+    for t in turns {
         let who = match t.role {
             Role::User => "User".to_string(),
             Role::Assistant => s.agent.describe().to_string(),
             Role::Tool => "Tool calls".to_string(),
             Role::Info => "Note".to_string(),
+            Role::Compaction => match t
+                .compaction
+                .as_ref()
+                .and_then(|c| c.method.as_deref())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                Some(m) => format!("Compacted ({m})"),
+                None => "Compacted".to_string(),
+            },
         };
         md.push_str(&format!("\n## {who}\n\n"));
         if t.role == Role::Tool {
@@ -531,27 +815,40 @@ fn write_handoff(s: &Session) -> Result<PathBuf> {
 }
 
 /// A one-line account of what [`open`] did, for the footer or the terminal.
-pub fn describe(s: &Session, target: Agent, how: How, plan: &Plan) -> String {
+pub fn describe(s: &Session, target: Agent, how: How, plan: &Plan, compact: Compact) -> String {
+    let note = if compact.on() && matches!(how, How::Native | How::Handoff) {
+        format!(" · {}", compact.label())
+    } else {
+        String::new()
+    };
     match how {
         How::Resume => format!("resuming {} {}", s.agent.key(), s.id),
         How::Restore => format!(
             "restored {} from seance's archive",
             s.path.as_deref().map(tilde).unwrap_or_default()
         ),
-        How::Native => format!("wrote {} as a new {} session", s.agent.key(), target.key()),
-        How::Handoff => format!(
-            "{} starts with the transcript of {} {} in {}",
-            target.key(),
+        How::Native => format!(
+            "wrote {} as a new {} session{}",
             s.agent.key(),
-            s.id,
-            tilde(&plan.cwd)
+            target.key(),
+            note
         ),
+        How::Handoff => {
+            format!(
+                "{} starts with the transcript of {} {} in {}",
+                target.key(),
+                s.agent.key(),
+                s.id,
+                tilde(&plan.cwd)
+            ) + &note
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Compaction;
 
     fn s() -> Session {
         Session {
@@ -595,6 +892,40 @@ mod tests {
     }
 
     #[test]
+    fn compaction_turns_survive_moves() {
+        let turns = vec![
+            Turn::new(Role::User, "hello"),
+            Turn::new(Role::Assistant, "hi"),
+            Turn::summary(
+                "Earlier summary",
+                Compaction {
+                    method: Some("handoff".into()),
+                    tokens_before: 200,
+                    tokens_after: 30,
+                },
+            ),
+            Turn::new(Role::User, "next"),
+        ];
+        let c = chat(&s(), &turns);
+        let summary = c
+            .iter()
+            .find(|(role, text)| {
+                *role == Role::User && text.contains("Summary of the earlier conversation")
+            })
+            .expect("summary travels as a user note");
+        assert!(summary.1.contains("Earlier summary"));
+
+        let sparkle = sparkle_chat(&s(), &turns);
+        let info = sparkle
+            .iter()
+            .find(|t| t.role == Role::Compaction)
+            .and_then(|t| t.compaction.as_ref())
+            .expect("sparkle keeps the compaction row");
+        assert_eq!(info.method.as_deref(), Some("handoff"));
+        assert_eq!((info.tokens_before, info.tokens_after), (200, 30));
+    }
+
+    #[test]
     fn folder_names_match_the_agents() {
         assert_eq!(
             claude_project(Path::new("/home/me/Documents/code/seance")),
@@ -613,8 +944,11 @@ mod tests {
         let mut g = s();
         assert_eq!(how(&g, Agent::Codex, false), Some(How::Resume));
         assert_eq!(how(&g, Agent::Claude, false), Some(How::Native));
+        assert_eq!(how(&g, Agent::Sparkle, false), Some(How::Native));
         assert_eq!(how(&g, Agent::Opencode, false), Some(How::Handoff));
         assert_eq!(how(&g, Agent::Hermes, false), Some(How::Handoff));
+        g.agent = Agent::Sparkle;
+        assert_eq!(how(&g, Agent::Sparkle, false), Some(How::Resume));
         g.agent = Agent::Hermes;
         assert_eq!(how(&g, Agent::Hermes, false), Some(How::Resume));
         g.ghost = true;
@@ -625,5 +959,89 @@ mod tests {
         assert_eq!(how(&g, Agent::Codex, true), Some(How::Restore));
         // A ghost codex session without its file: codex gets the transcript instead.
         assert_eq!(how(&g, Agent::Codex, false), Some(How::Handoff));
+        // A deleted sparkle conversation is written back as a new one.
+        g.agent = Agent::Sparkle;
+        g.ghost = true;
+        assert_eq!(how(&g, Agent::Sparkle, false), Some(How::Native));
+    }
+
+    #[test]
+    fn sparkle_ids_are_lowercase_ulids() {
+        let a = ulid();
+        let b = ulid();
+        assert_eq!(a.len(), 26);
+        assert!(
+            a.chars()
+                .all(|c| "0123456789abcdefghjkmnpqrstvwxyz".contains(c))
+        );
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn native_sparkle_write_round_trips_the_branch_and_compaction() {
+        let path =
+            std::env::temp_dir().join(format!("seance-redeploy-sparkle-{}.db", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversations (
+                 id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT NOT NULL,
+                 created_ms INTEGER NOT NULL, tip_id TEXT);
+             CREATE TABLE messages (
+                 id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, parent_id TEXT,
+                 role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT, model TEXT,
+                 input_tokens INTEGER, output_tokens INTEGER, duration_ms INTEGER,
+                 created_ms INTEGER NOT NULL, compacted_from TEXT, compaction_method TEXT,
+                 compaction_tokens_before INTEGER, compaction_tokens_after INTEGER);
+             CREATE TABLE message_attachments (
+                 id TEXT PRIMARY KEY, message_id TEXT NOT NULL, ord INTEGER NOT NULL,
+                 kind TEXT NOT NULL, mime TEXT, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        drop(conn);
+        let source = Session {
+            agent: Agent::Claude,
+            id: "src".into(),
+            title: "Moved chat".into(),
+            ..s()
+        };
+        let turns = vec![
+            Turn::new(Role::User, "hello"),
+            Turn::new(Role::Assistant, "hi"),
+            Turn::summary(
+                "Earlier summary",
+                Compaction {
+                    method: Some("handoff".into()),
+                    tokens_before: 100,
+                    tokens_after: 20,
+                },
+            ),
+            Turn::new(Role::User, "next"),
+        ];
+        let dir = Path::new("/tmp");
+        let new = write_sparkle_at(&path, &source, &turns, dir, "test-model").unwrap();
+        assert_eq!(new.agent, Agent::Sparkle);
+        assert_eq!(new.title, "Moved chat");
+        assert_eq!(new.model.as_deref(), Some("test-model"));
+
+        let sessions = sources::sparkle::scan_path(&path).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!(s.id, new.id);
+        assert_eq!(s.title, "Moved chat");
+        assert_eq!(s.prompt, "hello");
+        assert_eq!(s.model.as_deref(), Some("test-model"));
+        let read = sources::sparkle::transcript_path(&path, s).unwrap();
+        let roles: Vec<Role> = read.iter().map(|t| t.role).collect();
+        assert!(roles.contains(&Role::Compaction));
+        let info = read
+            .iter()
+            .find(|t| t.role == Role::Compaction)
+            .and_then(|t| t.compaction.as_ref())
+            .unwrap();
+        assert_eq!(info.method.as_deref(), Some("handoff"));
+        assert_eq!((info.tokens_before, info.tokens_after), (100, 20));
+        assert_eq!(read.last().unwrap().text, "next");
+        std::fs::remove_file(&path).unwrap();
     }
 }

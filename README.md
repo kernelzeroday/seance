@@ -41,7 +41,8 @@ The filter searches titles, first prompts, folders, models and ids, **and what w
 every word must appear somewhere in the session's details or its conversation. A session
 that matched only in its conversation shows the matching words on its second line
 (`⌕ …snippet…`), and the preview highlights every match and opens at the latest one. Only
-your messages and the agent's replies are indexed, not tool output or system prompts. The
+your messages, the agent's replies and compaction summaries are indexed, not tool output or
+system prompts. The
 text index lives in `~/.cache/seance/text-index.json` and is kept current in the background
 (`⌕ indexing N` in the header); only sessions that changed are read again.
 
@@ -56,11 +57,13 @@ whose size or time changed. Seance's own reads never wake it (SQLite `-shm` file
 open/close events are ignored); idle, it uses no measurable CPU. `● live` in the header
 shows the watches are on; ^R still rescans everything.
 
-`CLAUDE_CONFIG_DIR`, `CLAURST_HOME`, `CODEX_HOME`, `HERMES_HOME`, `PI_CODING_AGENT_SESSION_DIR` and
-`XDG_DATA_HOME` are honoured. seance only reads these files and databases (SQLite is opened
-read-only); it never changes one, and only adds new session files when you move a session to
-another agent (see [Archive](#archive)). Parsed file sessions are cached in `~/.cache/seance/index.json` by size
-and modification time, so a rescan only reads what changed.
+`CLAUDE_CONFIG_DIR`, `CLAURST_HOME`, `CODEX_HOME`, `HERMES_HOME`, `PI_CODING_AGENT_SESSION_DIR`,
+`SPARKLE_HOME`, `LLM_USER_PATH` and `XDG_DATA_HOME` are honoured. seance only reads these files
+and databases (SQLite is opened read-only); it never changes one, and only adds new session
+files — or, for sparkle, a new conversation in its database — when you move a session to
+another agent (see [Archive](#archive)). Parsed file sessions are cached in
+`~/.cache/seance/index.json` by size and modification time, so a rescan only reads what
+changed. Sparkle previews follow the active branch and show compaction entries as summaries.
 
 Antigravity keeps its steps as protobuf without a published schema; its preview shows the
 prompts, the assistant's prose and the tool calls it can read from them.
@@ -80,21 +83,28 @@ are compressed; the conversations themselves take very little space.
 When an agent deletes a session (or its logs), seance keeps listing it, marked `◌` and
 `archived` (`"ghost": true` in JSON). It previews, searches and copies like any other.
 Enter restores it: the archived file goes back where it was, and the agent resumes it as
-usual. An agent whose sessions live in a database it owns can't be handed the session back
+usual. A sparkle conversation is written back as a new conversation in sparkle's database.
+An agent whose sessions live in a database it owns can't be handed the session back
 that way, so seance asks which agent should take it.
 
 **Any session can move to another agent** (^T in the picker, or `seance open ID --with AGENT`):
 
 | to                     | how                                                                 |
 |------------------------|---------------------------------------------------------------------|
-| claude, pi, omp        | **full history**: written as a new session in that agent's own format and resumed, the whole conversation in context |
+| claude, pi, omp, sparkle | **full history**: written as a new session in that agent's own format and resumed, the whole conversation in context. Sparkle sessions are inserted into its database; if it is missing or too old, seance attaches the transcript to sparkle's first message with `-f` instead |
 | codex, opencode, fx, agy, hermes | **handoff**: the conversation goes to `~/.local/share/seance/handoff/AGENT-ID.md`, and the agent starts a new session asked to read it |
 | its own agent          | resume, or restore if the agent deleted it                          |
 
 Tool calls travel as one-line notes (`[tool: bash  ls]`); their output is not carried over.
 A moved session opens with a short note saying where it came from. pi and omp sessions get
-the model those agents are set to start with. `archive = false` in the config turns all of
-this off.
+the model those agents are set to start with.
+
+Add `--compact` to open a smaller conversation (`Tab` cycles the mode in the picker's
+open-with menu): `--compact` or `--compact auto` reuses a sparkle compaction summary when
+there is one and otherwise applies `shake`; `shake[:N]` elides large code blocks and long
+older messages while keeping the last N intact; `trim[:N]` keeps only the last N messages.
+Compaction is local (no model call) and applies to full-history and handoff opens.
+`archive = false` in the config turns all of this off.
 
 ## Keys
 
@@ -111,7 +121,7 @@ this off.
 | ^V             | show or hide the preview                                       |
 | ^Y             | copy the conversation to the clipboard (`wl-copy` on Wayland, `xclip`/`xsel` on X11, else OSC 52) |
 | ^E             | copy the resume command (or click the `↵ …` line above the preview) |
-| ^T             | open the session with another agent (see [Archive](#archive))  |
+| ^T             | open the session with another agent; Tab in that menu cycles full ↔ compacted (see [Archive](#archive)) |
 | ^R             | rescan                                                         |
 | Esc            | clear the filter, then quit                                    |
 | ^C ^C, ^D ^D   | quit (press twice quickly; the first ^C also clears the filter) |
@@ -140,7 +150,7 @@ seance list [-a AGENT] [-H] [-n N] [--json]
 seance search QUERY…      search titles and conversations (--json, -a, -H, -n)
 seance show ID [--copy]   print a session's whole conversation, or copy it (--json, --last N)
 seance resume ID          resume by id (a unique prefix is enough); restores an archived one first
-seance open ID --with AGENT   move a session to another agent and open it there
+seance open ID --with AGENT [--compact [METHOD]]   move a session to another agent and open it there
 seance archive            bring the archive up to date and show what it holds
 seance new AGENT [DIR]    start a new session
 seance agents             which agents are installed, with session counts
@@ -176,7 +186,7 @@ seance agents                                           installed agents and ses
 Unix seconds, `messages`, `model`, `path`, and `ghost` when only seance's archive still has
 it) plus `resume`, the shell command that reopens it (`seance resume ID` for a ghost);
 `search` adds `matched` (`details` or `text`) and `snippet`, and `show --json` adds `turns`
-(`role`: user / assistant / tool / info, `text`). Ids can be shortened to any unique prefix.
+(`role`: user / assistant / tool / info / compaction, `text`). Ids can be shortened to any unique prefix.
 `search` exits 1 when nothing matches. Run without a terminal, bare `seance` says how to
 use these instead of trying to draw the picker.
 

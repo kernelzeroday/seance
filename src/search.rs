@@ -24,7 +24,7 @@ use crate::{
 
 /// The most text kept per session (the newest part is kept).
 const MAX_DOC: usize = 2_000_000;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 pub fn doc_key(s: &Session) -> String {
     format!("{}:{}", s.agent.key(), s.id)
@@ -57,7 +57,9 @@ pub fn extract(s: &Session) -> String {
     };
     let mut out = String::new();
     for t in turns {
-        if matches!(t.role, Role::User | Role::Assistant) && !t.text.trim().is_empty() {
+        if matches!(t.role, Role::User | Role::Assistant | Role::Compaction)
+            && !t.text.trim().is_empty()
+        {
             out.push_str(t.text.trim());
             out.push('\n');
         }
