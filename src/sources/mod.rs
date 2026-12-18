@@ -129,6 +129,75 @@ pub fn raw_transcript(s: &Session) -> Result<Vec<Turn>> {
     Ok(merged)
 }
 
+/// Reads sessions from another machine's home directory (or an agent config directory) for
+/// `seance import`: Claude (`~/.claude` and `~/.claude-*` project logs), Codex, pi, omp, and
+/// tengu. The returned sessions point at the files in `base`; `Archive::import` stores them
+/// as archive-only ghosts.
+pub fn collect_import(base: &Path) -> Vec<Session> {
+    let cache = FileCache::default();
+    let mut out = Vec::new();
+
+    let claude_name = base
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(".claude"));
+    let mut claude_roots = Vec::new();
+    if claude_name && base.join("projects").is_dir() {
+        claude_roots.push(base.join("projects"));
+    } else {
+        let default = base.join(".claude/projects");
+        if default.is_dir() {
+            claude_roots.push(default);
+        }
+        if let Ok(rd) = fs::read_dir(base) {
+            for entry in rd.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(".claude-") {
+                    let root = entry.path().join("projects");
+                    if root.is_dir() {
+                        claude_roots.push(root);
+                    }
+                }
+            }
+        }
+    }
+    for root in claude_roots {
+        let files = files_with(&root, ".jsonl", 1);
+        out.extend(cache.parse_all(files, claude::parse));
+    }
+
+    let mut codex_roots = Vec::new();
+    if base
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy() == ".codex")
+        && base.join("sessions").is_dir()
+    {
+        codex_roots.push(base.to_path_buf());
+    }
+    let default_codex = base.join(".codex");
+    if default_codex.join("sessions").is_dir() {
+        codex_roots.push(default_codex);
+    }
+    for root in codex_roots {
+        let files = files_with(&root.join("sessions"), ".jsonl", 4);
+        let mut sessions = cache.parse_all(files, codex::parse);
+        let names = codex::thread_names(&root);
+        codex::apply_names(&mut sessions, &names);
+        out.extend(sessions);
+    }
+
+    for (agent, rel, depth) in [
+        (Agent::Pi, ".pi/agent/sessions", 1),
+        (Agent::Omp, ".omp/agent/sessions", 1),
+        (Agent::Tengu, ".tengu/sessions", 0),
+    ] {
+        let root = base.join(rel);
+        if root.is_dir() {
+            let files = files_with(&root, ".jsonl", depth);
+            out.extend(cache.parse_all(files, |p| pilike::parse(agent, p)));
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // What to watch for live updates
 
@@ -512,4 +581,32 @@ pub fn titleize(s: &str) -> String {
         None => s,
     };
     crate::text::one_line(&crate::text::strip_tags(s), 200)
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn collects_claude_default_and_profile_logs() {
+        let dir = std::env::temp_dir().join(format!("seance-import-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (config, id) in [(".claude", "s-default"), (".claude-j", "s-profile")] {
+            let project = dir.join(config).join("projects/-tmp-demo");
+            fs::create_dir_all(&project).unwrap();
+            let body = format!(
+                r#"{{"type":"user","message":{{"role":"user","content":"hello {id}"}},"cwd":"/tmp/demo","timestamp":"2026-05-23T17:00:00Z"}}
+{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hi"}}]}},"timestamp":"2026-05-23T17:00:01Z"}}
+"#
+            );
+            fs::write(project.join(format!("{id}.jsonl")), body).unwrap();
+        }
+        let sessions = collect_import(&dir);
+        let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(sessions.len(), 2);
+        assert!(ids.contains(&"s-default"));
+        assert!(ids.contains(&"s-profile"));
+        assert!(sessions.iter().all(|s| s.agent == Agent::Claude));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

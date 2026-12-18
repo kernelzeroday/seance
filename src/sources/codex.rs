@@ -22,11 +22,18 @@ pub(super) fn root() -> PathBuf {
 }
 
 pub fn scan(cache: &FileCache) -> Result<Vec<Session>> {
-    let files = files_with(&root().join("sessions"), ".jsonl", 4);
+    let root = root();
+    let files = files_with(&root.join("sessions"), ".jsonl", 4);
     let mut sessions = cache.parse_all(files, parse);
     // Thread names change after the rollout is written; read them fresh each time.
+    let names = thread_names(&root);
+    apply_names(&mut sessions, &names);
+    Ok(sessions)
+}
+
+pub(super) fn thread_names(root: &Path) -> HashMap<String, String> {
     let mut names: HashMap<String, String> = HashMap::new();
-    let _ = each_json_line(&root().join("session_index.jsonl"), |_, v| {
+    let _ = each_json_line(&root.join("session_index.jsonl"), |_, v| {
         if let (Some(id), Some(name)) = (
             v.get("id").and_then(Value::as_str),
             v.get("thread_name").and_then(Value::as_str),
@@ -36,7 +43,11 @@ pub fn scan(cache: &FileCache) -> Result<Vec<Session>> {
         }
         true
     });
-    for s in &mut sessions {
+    names
+}
+
+pub(super) fn apply_names(sessions: &mut [Session], names: &HashMap<String, String>) {
+    for s in sessions {
         if let Some(n) = names.get(&s.id) {
             if s.prompt.is_empty() {
                 s.prompt = std::mem::take(&mut s.title);
@@ -44,7 +55,6 @@ pub fn scan(cache: &FileCache) -> Result<Vec<Session>> {
             s.title = titleize(n);
         }
     }
-    Ok(sessions)
 }
 
 fn user_text(p: &Value) -> Option<String> {
@@ -65,7 +75,7 @@ fn user_text(p: &Value) -> Option<String> {
     (!text.is_empty()).then(|| text.join("\n"))
 }
 
-fn parse(path: &Path) -> Option<Session> {
+pub(super) fn parse(path: &Path) -> Option<Session> {
     let (mut id, mut cwd, mut model) = (None::<String>, None::<String>, None::<String>);
     let mut prompt = String::new();
     let mut messages = 0;

@@ -47,7 +47,7 @@ fn typed(v: &Value) -> Option<String> {
     Some(clean)
 }
 
-fn parse(path: &Path) -> Option<Session> {
+pub(super) fn parse(path: &Path) -> Option<Session> {
     let id = path.file_stem()?.to_str()?.to_string();
     let (mut prompt, mut ai_title, mut custom, mut summary) =
         (String::new(), String::new(), String::new(), String::new());

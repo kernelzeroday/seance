@@ -106,6 +106,19 @@ older messages while keeping the last N intact; `trim[:N]` keeps only the last N
 Compaction is local (no model call) and applies to full-history and handoff opens.
 `archive = false` in the config turns all of this off.
 
+To bring in sessions from another machine or a backup, point `seance import` at a copied
+home directory (or an agent config directory):
+
+```sh
+seance import /path/to/old-home
+```
+
+It reads Claude's `.claude/projects` and `.claude-*/projects`, Codex's `.codex/sessions`
+(plus `session_index.jsonl`), `.pi/agent/sessions`, and `.omp/agent/sessions`. Imported
+sessions go straight into seance's archive as ghosts, so they show up in the picker,
+`seance search`, and `seance show` without copying anything into the local agents'
+directories. Run `seance open ID --with AGENT` to carry one into a new local session.
+
 ## Keys
 
 | key            | does                                                           |
@@ -152,6 +165,7 @@ seance show ID [--copy]   print a session's whole conversation, or copy it (--js
 seance resume ID          resume by id (a unique prefix is enough); restores an archived one first
 seance open ID --with AGENT [--compact [METHOD]]   move a session to another agent and open it there
 seance archive            bring the archive up to date and show what it holds
+seance import DIR         import sessions from another machine's agent logs into the archive
 seance new AGENT [DIR]    start a new session
 seance agents             which agents are installed, with session counts
 ```

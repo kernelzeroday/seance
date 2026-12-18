@@ -137,6 +137,13 @@ enum Cmd {
     },
     /// Bring seance's archive of every session up to date and show what it holds
     Archive,
+    /// Import sessions from another machine's home or agent logs into seance's archive
+    Import {
+        /// Folder containing .claude/projects, .claude-*/projects, .codex/sessions,
+        /// .pi/agent/sessions, or .omp/agent/sessions
+        #[arg(value_name = "DIR")]
+        dir: PathBuf,
+    },
     /// Print a session's whole conversation
     Show {
         id: String,
@@ -434,6 +441,45 @@ fn real_main() -> Result<()> {
                     text::ago(s.updated, now),
                     text::fit(&s.id, 38),
                     text::fit(&s.title, 60),
+                );
+            }
+            Ok(())
+        }
+        Some(Cmd::Import { dir }) => {
+            if !cfg.archive() {
+                bail!("the archive is off (archive = false in the config)");
+            }
+            let dir = if dir.is_absolute() {
+                dir
+            } else {
+                here.join(dir)
+            };
+            if !dir.is_dir() {
+                bail!("{} is not a folder", dir.display());
+            }
+            let sessions = sources::collect_import(&dir);
+            let mut archive = archive::Archive::open()?;
+            let result = archive.import(&sessions)?;
+            if result.added == 0 {
+                out!(
+                    "no new sessions imported ({} already archived or empty)",
+                    result.skipped
+                );
+            } else {
+                out!("imported {} sessions into seance's archive", result.added);
+                for agent in Agent::ALL {
+                    if let Some(n) = result.by_agent.get(&agent) {
+                        out!("  {:<9} {:>4}", agent.key(), n);
+                    }
+                }
+                if result.skipped > 0 {
+                    out!(
+                        "skipped {} already archived or empty sessions",
+                        result.skipped
+                    );
+                }
+                out!(
+                    "They are archive-only ghosts: `seance show ID`, `seance search ...`, or `seance open ID --with AGENT`."
                 );
             }
             Ok(())

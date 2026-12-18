@@ -40,7 +40,7 @@ fn user_text(v: &Value) -> Option<String> {
     (!is_scaffolding(&t)).then_some(t)
 }
 
-fn parse(agent: Agent, path: &Path) -> Option<Session> {
+pub(super) fn parse(agent: Agent, path: &Path) -> Option<Session> {
     let (mut id, mut cwd, mut title, mut model) = (
         None::<String>,
         None::<String>,

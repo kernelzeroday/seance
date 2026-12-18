@@ -97,6 +97,13 @@ pub struct Stats {
     pub db_size: u64,
 }
 
+#[derive(Debug, Default)]
+pub struct Imported {
+    pub added: usize,
+    pub skipped: usize,
+    pub by_agent: HashMap<Agent, usize>,
+}
+
 impl Archive {
     pub fn open() -> Result<Archive> {
         let path = path().context("no data directory")?;
@@ -225,6 +232,71 @@ impl Archive {
         }
         tx.commit()?;
         Ok(Synced { saved, lost })
+    }
+
+    /// Imports sessions read from another machine's logs as archive-only ghosts. Sessions
+    /// already in the archive (same agent and id) and sessions with no readable turns are
+    /// skipped. Imported metadata keeps no local file path, so `seance open ... --with AGENT`
+    /// writes a fresh local session instead of trying to restore the old machine's path.
+    pub fn import(&mut self, sessions: &[Session]) -> Result<Imported> {
+        let mut known: HashSet<(String, String)> = HashSet::new();
+        {
+            let mut q = self.db.prepare("SELECT agent, id FROM sessions")?;
+            let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                known.insert(row?);
+            }
+        }
+        let mut fresh: Vec<&Session> = Vec::new();
+        let mut skipped = 0usize;
+        for s in sessions {
+            let k = (s.agent.key().to_string(), s.id.clone());
+            if known.contains(&k) {
+                skipped += 1;
+                continue;
+            }
+            known.insert(k);
+            fresh.push(s);
+        }
+        let stamps: Vec<(&Session, String)> = fresh.iter().map(|s| (*s, stamp(s))).collect();
+        let packed = pack_all(&stamps);
+        skipped += fresh.len().saturating_sub(packed.len());
+        let now = crate::text::now();
+        let tx = self.db.transaction()?;
+        let mut out = Imported {
+            added: 0,
+            skipped,
+            by_agent: HashMap::new(),
+        };
+        for p in packed {
+            if p.nturns == 0 {
+                out.skipped += 1;
+                continue;
+            }
+            let mut meta = p.session.clone();
+            meta.path = None;
+            meta.ghost = false;
+            let meta_stamp = stamp(&meta);
+            tx.execute(
+                "INSERT INTO sessions (agent, id, meta, stamp, turns, nturns, raw, plain, first, saved, gone)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
+                params![
+                    meta.agent.key(),
+                    meta.id,
+                    serde_json::to_string(&meta)?,
+                    meta_stamp,
+                    p.turns,
+                    p.nturns as i64,
+                    p.raw,
+                    p.plain as i64,
+                    now
+                ],
+            )?;
+            out.added += 1;
+            *out.by_agent.entry(meta.agent).or_default() += 1;
+        }
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Every archived session's details, `ghost` unset.
@@ -465,6 +537,38 @@ mod tests {
         assert_eq!(turns[1].text, "hi!");
         assert_eq!(
             a.raw(Agent::Claude, "s1").unwrap().unwrap(),
+            BODY.as_bytes()
+        );
+        let st = a.stats().unwrap();
+        assert_eq!((st.sessions, st.ghosts, st.with_file), (1, 1, 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_sessions_as_archive_only_ghosts() {
+        let dir =
+            std::env::temp_dir().join(format!("seance-import-archive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut a = Archive::open_at(&dir.join("a.db")).unwrap();
+        let s = session(&dir, "outside", BODY);
+
+        let r = a.import(std::slice::from_ref(&s)).unwrap();
+        assert_eq!((r.added, r.skipped), (1, 0));
+        assert_eq!(r.by_agent.get(&Agent::Claude), Some(&1));
+        // Importing the same session again is a no-op.
+        let r = a.import(std::slice::from_ref(&s)).unwrap();
+        assert_eq!((r.added, r.skipped), (0, 1));
+
+        let archived = a.sessions().unwrap();
+        assert_eq!(archived.len(), 1);
+        assert!(archived[0].path.is_none());
+        let g = ghosts(archived, &[], &[Agent::Claude]);
+        assert_eq!(g.len(), 1);
+        assert!(g[0].ghost);
+        assert_eq!(a.turns(Agent::Claude, "outside").unwrap().len(), 2);
+        assert_eq!(
+            a.raw(Agent::Claude, "outside").unwrap().unwrap(),
             BODY.as_bytes()
         );
         let st = a.stats().unwrap();
